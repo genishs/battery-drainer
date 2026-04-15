@@ -1,0 +1,65 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install psutil numpy pyinstaller
+
+      - name: Build exe
+        run: |
+          pyinstaller `
+            --onefile `
+            --windowed `
+            --name BatteryDrainer `
+            --hidden-import psutil `
+            --hidden-import numpy `
+            drainer.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatteryDrainer
+          path: dist/BatteryDrainer.exe
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Battery Drainer ${{ github.ref_name }}"
+          body: |
+            ## Battery Drainer ${{ github.ref_name }}
+
+            Windows GUI 앱 — CPU / 메모리 풀로드로 배터리를 빠르게 방전시키고 잔량 및 완전방전 예상 시간을 실시간 표시합니다.
+
+            ### 다운로드
+            아래 `BatteryDrainer.exe` 를 받아 바로 실행하세요. (설치 불필요)
+
+            ### GPU 로드
+            exe 단독 실행 시 GPU 항목은 "없음"으로 표시됩니다.
+            GPU 방전까지 원하면 Python 환경에서 직접 실행하세요:
+            ```
+            pip install torch torch-directml
+            python drainer.py
+            ```
+          files: dist/BatteryDrainer.exe
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
