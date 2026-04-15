@@ -20,6 +20,41 @@ TORCH_CUDA = False
 TORCH_DML  = False
 _DML_DEVICE = None
 
+# ── GPU 워커 (별도 프로세스) ──────────────────────────────────────────────────
+def _gpu_worker_proc(stop_flag):
+    """
+    GPU 풀로드 전용 프로세스.
+    고정 크기 텐서 풀을 순환하며 matmul — 값 발산 없이 지속 부하.
+    """
+    try:
+        import torch
+        import torch_directml
+        device = torch_directml.device()
+
+        # 텐서 풀: 서로 다른 쌍을 번갈아 써서 값 발산 방지
+        N = 2048
+        POOL = 6
+        pool = [(torch.randn(N, N, device=device, dtype=torch.float32),
+                 torch.randn(N, N, device=device, dtype=torch.float32))
+                for _ in range(POOL)]
+
+        i = 0
+        while not stop_flag.value:
+            # 다음 인덱스 텐서에 결과를 덮어써서 값 범위 유지
+            a, b = pool[i % POOL]
+            c, d = pool[(i + 1) % POOL]
+            # 결과를 c 자리에 저장 (새 텐서 할당 없이 in-place 효과)
+            pool[(i + 1) % POOL] = (torch.matmul(a, b), d)
+            i += 1
+            # 매 64회마다 정규화로 발산 방지
+            if i % 64 == 0:
+                pool = [(t[0] / (t[0].norm() + 1e-6), t[1] / (t[1].norm() + 1e-6))
+                        for t in pool]
+    except Exception:
+        import traceback, sys
+        traceback.print_exc(file=sys.stderr)
+
+
 # ── CPU 워커 ──────────────────────────────────────────────────────────────────
 def _cpu_worker(stop_flag):
     try:
@@ -37,8 +72,9 @@ class DrainEngine:
         self._cpu_procs: list[multiprocessing.Process] = []
         self._cpu_stop = None
         self._mem_array = None
-        self._gpu_thread: threading.Thread | None = None
-        self._gpu_stop = threading.Event()
+        self._mem_keeper: threading.Thread | None = None
+        self._gpu_proc: multiprocessing.Process | None = None
+        self._gpu_stop_flag = None
         self.running = False
 
     def start(self):
@@ -56,22 +92,35 @@ class DrainEngine:
             p.start()
             self._cpu_procs.append(p)
 
-        # 메모리
+        # 메모리: 가용의 80% 할당 후 keeper 스레드로 지속 기록
         available = psutil.virtual_memory().available
         size = int(available * 0.80) // 4
         try:
-            self._mem_array = np.ones(size, dtype=np.float32)
-            self._mem_array[:] = np.random.random(size).astype(np.float32)
+            self._mem_array = np.empty(size, dtype=np.float32)
+            # 첫 터치: 물리 페이지 강제 할당
+            chunk = 1024 * 1024  # 4MB 단위
+            for i in range(0, size, chunk):
+                self._mem_array[i:i + chunk] = np.random.random(
+                    min(chunk, size - i)
+                ).astype(np.float32)
         except MemoryError:
             self._mem_array = None
 
-        # GPU
-        self._gpu_stop.clear()
-        if TORCH_CUDA or TORCH_DML:
-            self._gpu_thread = threading.Thread(
-                target=self._gpu_loop, daemon=True
+        if self._mem_array is not None:
+            self._mem_keeper = threading.Thread(
+                target=self._mem_keep_loop, daemon=True
             )
-            self._gpu_thread.start()
+            self._mem_keeper.start()
+
+        # GPU: 별도 프로세스로 격리 실행
+        if TORCH_DML or TORCH_CUDA:
+            self._gpu_stop_flag = multiprocessing.Value(ctypes.c_bool, False)
+            self._gpu_proc = multiprocessing.Process(
+                target=_gpu_worker_proc,
+                args=(self._gpu_stop_flag,),
+                daemon=True
+            )
+            self._gpu_proc.start()
 
     def stop(self):
         if not self.running:
@@ -90,22 +139,23 @@ class DrainEngine:
         self._mem_array = None
 
         # GPU
-        self._gpu_stop.set()
-        if self._gpu_thread:
-            self._gpu_thread.join(timeout=3)
-            self._gpu_thread = None
+        if self._gpu_stop_flag:
+            self._gpu_stop_flag.value = True
+        if self._gpu_proc and self._gpu_proc.is_alive():
+            self._gpu_proc.terminate()
+            self._gpu_proc.join(timeout=3)
+        self._gpu_proc = None
 
-    def _gpu_loop(self):
-        import torch
-        if TORCH_CUDA:
-            device = torch.device("cuda")
-        else:
-            device = _DML_DEVICE
-        size = 4096
-        a = torch.randn(size, size, device=device, dtype=torch.float32)
-        b = torch.randn(size, size, device=device, dtype=torch.float32)
-        while not self._gpu_stop.is_set():
-            a = torch.matmul(a, b)
+    def _mem_keep_loop(self):
+        """메모리가 OS에 의해 페이지아웃되지 않도록 지속적으로 랜덤 쓰기."""
+        arr = self._mem_array
+        size = len(arr)
+        chunk = 1024 * 256  # 1MB 단위
+        idx = 0
+        while self.running and arr is self._mem_array:
+            end = min(idx + chunk, size)
+            arr[idx:end] = np.random.random(end - idx).astype(np.float32)
+            idx = end if end < size else 0
 
     @property
     def gpu_label(self):
@@ -301,14 +351,34 @@ class App(tk.Tk):
 
     # ── 이벤트 ────────────────────────────────────────────────────────────────
     def _on_start(self):
+        # 버튼 즉시 비활성화 + 준비 중 표시
+        self._start_btn.config(state="disabled", text="준비 중...")
+        self._stop_btn.config(state="disabled")
         self._start_time = time.time()
+        # 무거운 초기화를 백그라운드 스레드에서 실행 → UI 프리징 방지
+        threading.Thread(target=self._start_engine, daemon=True).start()
+
+    def _start_engine(self):
         self._engine.start()
-        self._start_btn.config(state="disabled")
+        # 완료 후 UI 업데이트는 반드시 메인 스레드에서
+        self.after(0, self._on_start_done)
+
+    def _on_start_done(self):
+        self._start_btn.config(text="▶  방전 시작")
         self._stop_btn.config(state="normal")
 
     def _on_stop(self):
+        self._stop_btn.config(state="disabled", text="멈추는 중...")
+        self._start_btn.config(state="disabled")
+        threading.Thread(target=self._stop_engine, daemon=True).start()
+
+    def _stop_engine(self):
         self._engine.stop()
+        self.after(0, self._on_stop_done)
+
+    def _on_stop_done(self):
         self._start_time = None
+        self._stop_btn.config(text="⏹  멈추기")
         self._start_btn.config(state="normal")
         self._stop_btn.config(state="disabled")
         self._rate_var.set("측정 중...")
@@ -316,6 +386,7 @@ class App(tk.Tk):
         self._elapsed_var.set("--")
 
     def _on_quit(self):
+        # 종료도 블로킹되지 않도록
         self._engine.stop()
         self.destroy()
 
