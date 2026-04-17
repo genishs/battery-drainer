@@ -2,4 +2,6 @@ psutil>=5.9
 numpy>=1.24
 torch>=2.0
 torch-directml>=0.2   # AMD / Intel GPU on Windows (DirectML)
+moderngl>=5.0         # OpenGL 렌더링 (GPU 3D 부하)
+pygame>=2.0           # OpenGL 컨텍스트 및 창 관리
 pyinstaller>=6.0      # exe 빌드용
